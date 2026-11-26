@@ -3,7 +3,7 @@
 通过独立配置的图像 API 生成和编辑图片的 Codex 技能，安装或手动更新时可在 **OpenAI** 与 **Gemini** 两条模型路线间自动适配或切换。
 
 - **OpenAI 路线**（保持原有 OpenAI 兼容 Images API 方案）：当前首次出图使用 `gpt-image-2.6-flare`，修图使用 `gpt-image-2.6-sunburst`，默认 `quality=max`、`size=auto`，支持参考图、蒙版编辑、透明背景与 JSONL 批量生成。
-- **Gemini 路线**（新增 Gemini 原生 `generateContent` 方案）：当前使用 Nano Banana 2.1（`gemini-nano-banana-2.1`），默认思考程度 `thinking_level=high`（可选 `minimal / medium / high`），支持 `1K / 2K / 4K` 分辨率档位、14 种官方宽高比、最多 14 张参考图与 JSONL 批量生成。
+- **Gemini 路线**（新增 Gemini 原生 `generateContent` 方案）：当前使用 Nano Banana 2.1（`gemini-nano-banana-2.1`），默认思考程度 `thinking_level=high`（可选 `minimal / medium / high`），默认分辨率 `image_size=4K`（除非明确说明或基于当前项目背景等要求，默认使用 `4K`；可选 `1K / 2K / 4K`），支持 14 种官方宽高比、最多 14 张参考图与 JSONL 批量生成。
 - 安装或手动更新时由 Codex 询问所需模型路线，并自动将技能文件、配置模板与脚本适配或替换为对应路线；同路线更新保留 API 地址、密钥和默认参数并同步最新模型，切换路线时先备份原文件和配置再替换为新路线模板。
 - 每次实际出图前按当前已安装路线自动检查 GitHub 更新并迁移模型配置，不交互中断。
 - Base URL 和 API Key 保存在本机 `config.local.toml` 中，不读取全局 `OPENAI_API_KEY`、`GEMINI_API_KEY` 或 `GOOGLE_API_KEY`；调用失败时不切换服务、路线或回退到旧模型。
@@ -15,7 +15,7 @@
 在 Codex 中发送：
 
 ```text
-请从 https://github.com/everlst/imagegen-api 安装或更新 imagegen-api。先读取仓库最新 README；如果我尚未指定模型路线，先询问我要安装或切换为 OpenAI（Image 2.6 Flare / Sunburst）还是 Gemini（Nano Banana 2.1，默认思考程度 high）。确认后下载并运行最新 skills/imagegen-api/scripts/update_skill.py，按我的选择传 --provider openai 或 --provider gemini 执行 install 命令。同路线更新保留 API 地址、密钥和输出参数并同步最新模型；切换路线时先备份原文件和配置，再替换为目标路线的技能文件与配置模板，并默认启用出图前自动更新。完成后读取更新后的 SKILL.md 和 references/configuration.md，按需安装对应路线的 requirements.txt，运行 check-config 核对技能版本、模型路线和实际模型，再询问我是否将图片生成偏好添加到全局 AGENTS.md；明确同意后再写入。
+请从 https://github.com/everlst/imagegen-api 安装或更新 imagegen-api。先读取仓库最新 README；如果我尚未指定模型路线，先询问我要安装或切换为 OpenAI（Image 2.6 Flare / Sunburst）还是 Gemini（Nano Banana 2.1，默认思考程度 high、默认分辨率 4K）。确认后下载并运行最新 skills/imagegen-api/scripts/update_skill.py，按我的选择传 --provider openai 或 --provider gemini 执行 install 命令。同路线更新保留 API 地址、密钥和输出参数并同步最新模型；切换路线时先备份原文件和配置，再替换为目标路线的技能文件与配置模板，并默认启用出图前自动更新。完成后读取更新后的 SKILL.md 和 references/configuration.md，按需安装对应路线的 requirements.txt，运行 check-config 核对技能版本、模型路线和实际模型，再询问我是否将图片生成偏好添加到全局 AGENTS.md；明确同意后再写入。
 ```
 
 这条指令同时适用于首次安装、同路线升级和跨路线切换（OpenAI 与 Gemini 互切）。安装器会复用当前 Codex home 的 `skills/imagegen-api` 或 `~/.agents/skills/imagegen-api` 中的已有安装。自定义目录、项目级安装或多个副本时，使用 `--dest` 指向 Codex 实际加载的技能目录。
@@ -26,7 +26,7 @@
 # 安装或切换为 OpenAI 路线（Image 2.6 Flare / Sunburst）
 python skills/imagegen-api/scripts/update_skill.py install --provider openai
 
-# 安装或切换为 Gemini 路线（Nano Banana 2.1，默认思考程度 high）
+# 安装或切换为 Gemini 路线（Nano Banana 2.1，默认思考程度 high、默认分辨率 4K）
 python skills/imagegen-api/scripts/update_skill.py install --provider gemini
 ```
 
@@ -106,15 +106,15 @@ python scripts/image_gen.py edit \
   --prompt "仅将背景改为浅灰色，杯子造型、纹理和位置保持不变" \
   --out ./outputs/cup-v2.png
 
-# Gemini 路线（Nano Banana 2.1，默认 thinking_level=high）
+# Gemini 路线（Nano Banana 2.1，默认 thinking_level=high、image_size=4K）
 python scripts/image_gen.py generate \
   --prompt "一只陶瓷杯的产品摄影，柔和侧光，无文字" \
-  --image-size 2K --aspect-ratio 1:1 --out ./outputs/cup.png
+  --aspect-ratio 1:1 --out ./outputs/cup.png
 
 python scripts/image_gen.py edit \
   --image ./outputs/cup.png \
   --prompt "仅将背景改为浅灰色，杯子造型、纹理和位置保持不变" \
-  --image-size 2K --out ./outputs/cup-v2.png
+  --out ./outputs/cup-v2.png
 ```
 
 添加 `--dry-run` 可离线检查请求参数。配置文件默认相对于脚本定位，也可用 `--config /path/to/config.toml` 指定；无需在技能目录运行脚本。运行 `generate --help`、`edit --help` 或 `generate-batch --help` 查看参数。
@@ -122,7 +122,7 @@ python scripts/image_gen.py edit \
 ## 模型与输出
 
 - OpenAI 路线只使用当前发布版本的 Flare（`gpt-image-2.6-flare`）与 Sunburst（`gpt-image-2.6-sunburst`），`--model` 可在这两个当前型号之间选择；`complexity` 沿用官方默认 `high`，当前脚本没有接入 SVG、GIF 或 `markup` 参数。
-- Gemini 路线只使用当前发布版本的 Nano Banana 2.1（`gemini-nano-banana-2.1`），默认 `thinking_level=high`（可选 `minimal / medium / high`）、`image_size=1K`（可选 `1K / 2K / 4K`）、`aspect_ratio=auto`（支持 14 种官方比例）与最多 14 张参考图；原生不支持透明背景与 alpha 蒙版文件。
+- Gemini 路线只使用当前发布版本的 Nano Banana 2.1（`gemini-nano-banana-2.1`），默认 `thinking_level=high`（可选 `minimal / medium / high`）、`image_size=4K`（除非明确说明或基于当前项目背景等要求，默认使用 `4K`；可选 `1K / 2K / 4K`）、`aspect_ratio=auto`（支持 14 种官方比例）与最多 14 张参考图；原生不支持透明背景与 alpha 蒙版文件。
 
 仓库只提供空白配置模板。每位使用者应自行配置密钥；`config.local.toml`、虚拟环境和生成输出均不纳入版本管理。
 

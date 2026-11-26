@@ -31,6 +31,11 @@ PROVIDER_MODEL_PATTERNS = {
     "gemini": r"gemini-[\w.\-]+",
 }
 SUPPORTED_PROVIDERS = tuple(PROVIDER_MODEL_PATTERNS.keys())
+GEMINI_DEFAULT_4K_MIGRATION = "gemini_default_image_size_4k"
+PROVIDER_MIGRATIONS = {
+    "openai": (),
+    "gemini": (GEMINI_DEFAULT_4K_MIGRATION,),
+}
 
 
 class UpdateError(Exception):
@@ -280,33 +285,91 @@ def download_release(revision: str, provider: str = DEFAULT_PROVIDER) -> tuple[d
         raise UpdateError("Downloaded release is incomplete or invalid; installed files were not changed.") from exc
 
 
-def migrate_config(original: bytes, models: dict[str, str]) -> bytes:
-    """Change only the models table, retaining credentials, defaults and other text."""
+def _replace_toml_table(
+    text: str,
+    before: dict,
+    section: str,
+    updated: dict[str, str],
+    newline: str,
+) -> str:
+    table = f"[{section}]" + newline + newline.join(
+        f"{json.dumps(key)} = {json.dumps(value, ensure_ascii=False)}" for key, value in updated.items()
+    ) + newline + newline
+    header = re.search(rf"(?m)^[ \t]*\[{re.escape(section)}\][ \t]*(?:#[^\r\n]*)?\r?$", text)
+    if header:
+        next_header = re.search(r"(?m)^[ \t]*\[", text[header.end():])
+        end = header.end() + next_header.start() if next_header else len(text)
+        return text[:header.start()] + table + text[end:]
+    if section not in before:
+        return text.rstrip("\r\n") + newline + newline + table
+    raise ValueError()
+
+
+def _update_section_values(
+    text: str,
+    before: dict,
+    section: str,
+    changes: dict[str, str],
+    updated_section: dict[str, str],
+    newline: str,
+) -> str:
+    header = re.search(rf"(?m)^[ \t]*\[{re.escape(section)}\][ \t]*(?:#[^\r\n]*)?\r?$", text)
+    if not header:
+        return _replace_toml_table(text, before, section, updated_section, newline)
+    next_header = re.search(r"(?m)^[ \t]*\[", text[header.end():])
+    end = header.end() + next_header.start() if next_header else len(text)
+    body = text[header.end():end]
+    for key, value in changes.items():
+        pattern = re.compile(
+            rf'(?m)^([ \t]*(?:{re.escape(key)}|"{re.escape(key)}")[ \t]*=[ \t]*)(?:"[^"\r\n]*"|\'[^\'\r\n]*\')([ \t]*(?:#[^\r\n]*)?)(\r?)$'
+        )
+        encoded = json.dumps(value, ensure_ascii=False)
+        body, count = pattern.subn(lambda match: f"{match.group(1)}{encoded}{match.group(2)}{match.group(3)}", body)
+        if count != 1:
+            return _replace_toml_table(text, before, section, updated_section, newline)
+    return text[:header.end()] + body + text[end:]
+
+
+def migrate_config(
+    original: bytes,
+    models: dict[str, str],
+    default_upgrades: dict[str, tuple[str, str]] | None = None,
+) -> bytes:
+    """Update [models] and optional one-time [defaults] upgrades while retaining credentials and other text."""
     try:
         text = original.decode("utf-8")
         before = tomllib.loads(text)
         previous = before.get("models", {})
         if not isinstance(previous, dict):
             raise ValueError()
-        if all(previous.get(key) == value for key, value in models.items()):
+        models_need_update = not all(previous.get(key) == value for key, value in models.items())
+        previous_defaults = before.get("defaults", {})
+        if not isinstance(previous_defaults, dict):
+            raise ValueError()
+        default_changes: dict[str, str] = {}
+        if default_upgrades:
+            for key, (old_value, new_value) in default_upgrades.items():
+                current_value = previous_defaults.get(key)
+                if isinstance(current_value, str) and current_value.strip().upper() == old_value.upper():
+                    if current_value != new_value:
+                        default_changes[key] = new_value
+        if not models_need_update and not default_changes:
             return original
-        updated = dict(previous, **models)
-        if any(not isinstance(value, str) for value in updated.values()):
-            raise ValueError()
         newline = "\r\n" if "\r\n" in text else "\n"
-        table = "[models]" + newline + newline.join(
-            f"{json.dumps(key)} = {json.dumps(value, ensure_ascii=False)}" for key, value in updated.items()
-        ) + newline + newline
-        header = re.search(r"(?m)^[ \t]*\[models\][ \t]*(?:#[^\r\n]*)?\r?$", text)
-        if header:
-            next_header = re.search(r"(?m)^[ \t]*\[", text[header.end():])
-            end = header.end() + next_header.start() if next_header else len(text)
-            candidate = text[:header.start()] + table + text[end:]
-        elif "models" not in before:
-            candidate = text.rstrip("\r\n") + newline + newline + table
-        else:
-            raise ValueError()
-        expected = dict(before, models=updated)
+        candidate = text
+        expected = dict(before)
+        if models_need_update:
+            updated_models = dict(previous, **models)
+            if any(not isinstance(value, str) for value in updated_models.values()):
+                raise ValueError()
+            candidate = _replace_toml_table(candidate, before, "models", updated_models, newline)
+            expected["models"] = updated_models
+        if default_changes:
+            updated_defaults = dict(previous_defaults, **default_changes)
+            if any(not isinstance(value, str) for value in updated_defaults.values()):
+                raise ValueError()
+            candidate = _update_section_values(candidate, before, "defaults", default_changes, updated_defaults, newline)
+            expected["defaults"] = updated_defaults
         if tomllib.loads(candidate) != expected:
             raise ValueError()
         return candidate.encode("utf-8")
@@ -376,6 +439,19 @@ def _previous_managed_names(destination: Path) -> set[str]:
     return names
 
 
+def _previous_migrations(destination: Path) -> set[str]:
+    state_path = destination / STATE_FILE
+    if state_path.exists() and not state_path.is_symlink():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            migrations = state.get("migrations")
+            if isinstance(migrations, list):
+                return {item for item in migrations if isinstance(item, str)}
+        except (OSError, ValueError, TypeError):
+            pass
+    return set()
+
+
 def apply_release(
     destination: Path,
     manifest: dict,
@@ -418,12 +494,21 @@ def apply_release(
             configs.add(external_config)
     if provider_switched:
         planned[local_config] = files["config.example.toml"]
+        gemini_default_4k_needed = False
+        recorded_migrations = sorted(PROVIDER_MIGRATIONS[target_provider])
     else:
+        previous_migrations = _previous_migrations(destination)
+        gemini_default_4k_needed = (
+            target_provider == "gemini" and GEMINI_DEFAULT_4K_MIGRATION not in previous_migrations
+        )
+        local_upgrades = {"image_size": ("1K", "4K")} if gemini_default_4k_needed and local_config.exists() else None
         original_local = local_config.read_bytes() if local_config.exists() else files["config.example.toml"]
-        planned[local_config] = migrate_config(original_local, manifest["models"])
+        planned[local_config] = migrate_config(original_local, manifest["models"], default_upgrades=local_upgrades)
+        recorded_migrations = sorted(previous_migrations | set(PROVIDER_MIGRATIONS[target_provider]))
     if external_config is not None:
         original_external = external_config.read_bytes() if external_config.exists() else files["config.example.toml"]
-        planned[external_config] = migrate_config(original_external, manifest["models"])
+        external_upgrades = {"image_size": ("1K", "4K")} if gemini_default_4k_needed and external_config.exists() else None
+        planned[external_config] = migrate_config(original_external, manifest["models"], default_upgrades=external_upgrades)
     state_path = _managed_path(destination, STATE_FILE)
     state = {
         "version": manifest["version"],
@@ -431,6 +516,8 @@ def apply_release(
         "revision": revision,
         "hashes": {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
     }
+    if recorded_migrations:
+        state["migrations"] = recorded_migrations
     planned[state_path] = (json.dumps(state, indent=2, sort_keys=True) + "\n").encode()
     changes = {path: data for path, data in planned.items() if not path.exists() or path.read_bytes() != data}
     affected_paths = list(changes.keys()) + removals
@@ -439,7 +526,7 @@ def apply_release(
         for path in affected_paths
     }
     backup = None
-    if any(value is not None for value in previous.values()):
+    if any(path != state_path and value is not None for path, value in previous.items()):
         folder = destination.parent / f".{destination.name}-backups"
         folder.mkdir(mode=0o700, exist_ok=True)
         backup = folder / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.zip"

@@ -186,10 +186,12 @@ class UpdateSkillTests(unittest.TestCase):
         })
         self.assertEqual(parsed["defaults"], {
             "thinking_level": "high",
-            "image_size": "1K",
+            "image_size": "4K",
             "aspect_ratio": "auto",
             "output_format": "png",
         })
+        state = json.loads((self.destination / UPDATER.STATE_FILE).read_text())
+        self.assertEqual(state["migrations"], [UPDATER.GEMINI_DEFAULT_4K_MIGRATION])
         self.assertEqual(config.stat().st_mode & 0o777, 0o600)
         self.assertIsNone(result["backup"])
 
@@ -1005,6 +1007,116 @@ class UpdateSkillTests(unittest.TestCase):
         self.assertFalse(obsolete.exists())
         with zipfile.ZipFile(switched["backup"]) as archive:
             self.assertEqual(archive.read("references/obsolete-managed.md"), b"old managed note")
+
+    def test_gemini_120_default_1k_migrates_once_to_4k_and_respects_custom_sizes(self):
+        with self.remote():
+            UPDATER.update(self.destination, provider="gemini")
+        v120_config = (
+            "# Private Gemini 1.2.0 config\r\n"
+            "[api]\r\n"
+            'base_url = "https://gemini.example.invalid/v1beta"\r\n'
+            'api_key = "fake-gemini-key"\r\n'
+            "\r\n"
+            "[models]\r\n"
+            'generate = "gemini-nano-banana-2.1"\r\n'
+            'edit = "gemini-nano-banana-2.1"\r\n'
+            "\r\n"
+            "[defaults]\r\n"
+            'thinking_level = "high"\r\n'
+            'image_size = "1K" # default from 1.2.0\r\n'
+            'aspect_ratio = "auto"\r\n'
+            'output_format = "png"\r\n'
+        ).encode("utf-8")
+        v120_manifest = dict(self.gemini_manifest, version="1.2.0")
+        (self.destination / "version.json").write_text(json.dumps(v120_manifest, indent=2) + "\n")
+        (self.destination / "config.local.toml").write_bytes(v120_config)
+        state_path = self.destination / UPDATER.STATE_FILE
+        v120_state = {
+            "version": "1.2.0",
+            "provider": "gemini",
+            "revision": "0" * 40,
+            "hashes": {name: "0" * 64 for name in [*v120_manifest["files"], "version.json"]},
+        }
+        state_path.write_text(json.dumps(v120_state, indent=2))
+
+        with self.remote():
+            upgraded = UPDATER.update(self.destination)
+        self.assertTrue(upgraded["changed"])
+        self.assertEqual(upgraded["provider"], "gemini")
+        upgraded_raw = (self.destination / "config.local.toml").read_bytes()
+        self.assertIn(b"\r\n", upgraded_raw)
+        self.assertIn(b"# default from 1.2.0", upgraded_raw)
+        upgraded_cfg = tomllib.loads(upgraded_raw.decode("utf-8"))
+        self.assertEqual(upgraded_cfg["api"]["api_key"], "fake-gemini-key")
+        self.assertEqual(upgraded_cfg["defaults"]["image_size"], "4K")
+        self.assertEqual(
+            json.loads(state_path.read_text())["migrations"],
+            [UPDATER.GEMINI_DEFAULT_4K_MIGRATION],
+        )
+        with zipfile.ZipFile(upgraded["backup"]) as archive:
+            self.assertEqual(archive.read("config.local.toml"), v120_config)
+
+        user_1k_config = upgraded_raw.replace(b'image_size = "4K"', b'image_size = "1K"')
+        (self.destination / "config.local.toml").write_bytes(user_1k_config)
+        next_revision = "c" * 40
+        next_manifest = copy.deepcopy(self.manifest)
+        next_manifest["version"] = "1.3.0"
+        next_files = dict(self.repo_files)
+        next_files["skills/imagegen-api/version.json"] = json.dumps(next_manifest).encode()
+        with self.remote(files=next_files, revision=next_revision):
+            future_res = UPDATER.update(self.destination)
+        self.assertTrue(future_res["changed"])
+        self.assertEqual(
+            tomllib.loads((self.destination / "config.local.toml").read_text())["defaults"]["image_size"],
+            "1K",
+        )
+
+    def test_gemini_120_custom_2k_is_preserved_and_two_stage_reexec_migrates_1k_without_redownload(self):
+        env, _ = self.cli_environment()
+        subprocess.run(
+            [sys.executable, str(SOURCE / "scripts/update_skill.py"),
+             "install", "--provider", "gemini", "--dest", str(self.destination)],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=30, check=True)
+
+        state_path = self.destination / UPDATER.STATE_FILE
+        state_without_migrations = json.loads(state_path.read_text())
+        state_without_migrations.pop("migrations", None)
+        state_path.write_text(json.dumps(state_without_migrations, indent=2, sort_keys=True) + "\n")
+        custom_2k = UPDATER.migrate_config(OLD_GEMINI_CONFIG, self.gemini_manifest["models"])
+        (self.destination / "config.local.toml").write_bytes(custom_2k)
+        with self.remote() as network:
+            kept = UPDATER.update(self.destination)
+        self.assertFalse(kept["changed"])
+        self.assertIsNone(kept["backup"])
+        self.assertEqual(network.call_count, 1)
+        self.assertEqual(
+            tomllib.loads((self.destination / "config.local.toml").read_text())["defaults"]["image_size"],
+            "2K",
+        )
+        self.assertEqual(
+            json.loads(state_path.read_text())["migrations"],
+            [UPDATER.GEMINI_DEFAULT_4K_MIGRATION],
+        )
+
+        state_path.write_text(json.dumps(state_without_migrations, indent=2, sort_keys=True) + "\n")
+        config_1k = custom_2k.replace(b'image_size = "2K"', b'image_size = "1K"')
+        (self.destination / "config.local.toml").write_bytes(config_1k)
+        (self.root / "events.jsonl").unlink(missing_ok=True)
+        process, events = self.cli("generate", flags=("--force",))
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertIn("reloading", process.stderr)
+        zip_downloads = [entry for entry in events if entry["kind"] == "update" and "/zip/" in entry["url"]]
+        self.assertEqual(zip_downloads, [], events)
+        gemini_events = [entry for entry in events if entry["kind"] == "gemini"]
+        self.assertEqual(len(gemini_events), 1, events)
+        self.assertEqual(
+            gemini_events[0]["body"]["generationConfig"]["imageConfig"],
+            {"imageSize": "4K", "aspectRatio": "16:9"},
+        )
+        self.assertEqual(
+            tomllib.loads((self.destination / "config.local.toml").read_text())["defaults"]["image_size"],
+            "4K",
+        )
 
 
 if __name__ == "__main__":

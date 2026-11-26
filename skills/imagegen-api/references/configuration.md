@@ -33,7 +33,7 @@ output_format = "png"
 
 ## 安装和自动更新
 
-安装或手动更新时，如果用户尚未指定模型路线，Codex 会先询问用户要安装/保留/切换为 OpenAI（Image 2.6 Flare / Sunburst）还是 Gemini（Nano Banana 2.1，默认思考程度 `high`）。确认后下载仓库最新的 `skills/imagegen-api/scripts/update_skill.py`，使用已选择的 Python 3.11+ 解释器执行：
+安装或手动更新时，如果用户尚未指定模型路线，Codex 会先询问用户要安装/保留/切换为 OpenAI（Image 2.6 Flare / Sunburst）还是 Gemini（Nano Banana 2.1，默认思考程度 `high`、默认分辨率 `4K`）。确认后下载仓库最新的 `skills/imagegen-api/scripts/update_skill.py`，使用已选择的 Python 3.11+ 解释器执行：
 
 ```bash
 # 安装或保持 OpenAI（Image 2.6）

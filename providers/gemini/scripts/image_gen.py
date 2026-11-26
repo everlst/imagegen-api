@@ -2,7 +2,7 @@
 """Image API CLI for Gemini Nano Banana 2.1 over native generateContent.
 
 Uses a private, explicit Gemini API base URL and key from config.local.toml,
-defaulting to gemini-nano-banana-2.1 with thinking_level=high.
+defaulting to gemini-nano-banana-2.1 with thinking_level=high and image_size=4K.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ RELEASE = json.loads((SKILL_ROOT / "version.json").read_text(encoding="utf-8"))
 DEFAULT_MODEL = RELEASE["models"]["generate"]
 DEFAULT_EDIT_MODEL = RELEASE["models"]["edit"]
 DEFAULT_THINKING_LEVEL = "high"
-DEFAULT_IMAGE_SIZE = "1K"
+DEFAULT_IMAGE_SIZE = "4K"
 DEFAULT_ASPECT_RATIO = "auto"
 DEFAULT_OUTPUT_FORMAT = "png"
 DEFAULT_CONCURRENCY = 5
@@ -1128,7 +1128,7 @@ def main() -> int:
     config_args, _ = config_parser.parse_known_args()
     ACTIVE_CONFIG = _load_config(Path(config_args.config).expanduser().resolve())
     parser = argparse.ArgumentParser(
-        description="Custom Gemini Native Image API: Nano Banana 2.1 (default thinking=high)"
+        description="Custom Gemini Native Image API: Nano Banana 2.1 (default thinking=high, image_size=4K)"
     )
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to a private TOML configuration")
     subparsers = parser.add_subparsers(dest="command", required=True)

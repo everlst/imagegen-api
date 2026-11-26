@@ -1,6 +1,6 @@
 ---
 name: imagegen-api
-description: "通过用户配置的 Gemini 原生 generateContent 接口使用 Nano Banana 2.1（gemini-nano-banana-2.1）生成或编辑高质量图片，支持独立的 Base URL、API Key、思考程度（默认 high）、分辨率档位（1K/2K/4K）、宽高比与最多 14 张参考图。用于用户要求使用自定义 Gemini 图像接口、Nano Banana 2.1 出图或修图，以及沿用该接口的图像任务。已有 SVG、矢量图标或确定性代码图形的修改不使用此技能。"
+description: "通过用户配置的 Gemini 原生 generateContent 接口使用 Nano Banana 2.1（gemini-nano-banana-2.1）生成或编辑高质量图片，支持独立的 Base URL、API Key、思考程度（默认 high）、分辨率档位（1K/2K/4K，默认 4K）、宽高比与最多 14 张参考图。用于用户要求使用自定义 Gemini 图像接口、Nano Banana 2.1 出图或修图，以及沿用该接口的图像任务。已有 SVG、矢量图标或确定性代码图形的修改不使用此技能。"
 ---
 
 # ImageGen API（Gemini Nano Banana 2.1）
@@ -9,7 +9,7 @@ description: "通过用户配置的 Gemini 原生 generateContent 接口使用 N
 
 ## 安装、更新与版本检查
 
-安装或手动更新时，如果用户尚未指明模型路线，先询问用户要安装、保留或切换为 **OpenAI**（Image 2.6 Flare / Sunburst）还是 **Gemini**（Nano Banana 2.1，默认思考程度 `high`），再使用仓库的 `scripts/update_skill.py install --provider <openai|gemini>`（已有安装也可运行 `scripts/update_skill.py update --provider <openai|gemini>`）。不要用遇到已有目录就退出的下载流程代替。已有安装须更新原目录，不创建另一个同名技能；默认路径会查找当前 Codex home 的 `skills/imagegen-api` 和 `~/.agents/skills/imagegen-api`，已知宿主加载路径时用 `--dest` 指定该目录。
+安装或手动更新时，如果用户尚未指明模型路线，先询问用户要安装、保留或切换为 **OpenAI**（Image 2.6 Flare / Sunburst）还是 **Gemini**（Nano Banana 2.1，默认思考程度 `high`、默认分辨率 `4K`），再使用仓库的 `scripts/update_skill.py install --provider <openai|gemini>`（已有安装也可运行 `scripts/update_skill.py update --provider <openai|gemini>`）。不要用遇到已有目录就退出的下载流程代替。已有安装须更新原目录，不创建另一个同名技能；默认路径会查找当前 Codex home 的 `skills/imagegen-api` 和 `~/.agents/skills/imagegen-api`，已知宿主加载路径时用 `--dest` 指定该目录。
 
 `version.json` 是技能版本、当前路线与模型的唯一来源。更新脚本检查固定 GitHub 仓库 `everlst/imagegen-api` 的 main 提交，按所选路线更新托管文件。同路线更新保留已有 API 地址、密钥、默认参数及其他用户文件，仅同步 `[models]`；切换路线（如 OpenAI 与 Gemini 互切）时先备份原文件和原 `config.local.toml`，再替换为目标路线的托管文件与空白配置模板，避免跨服务复用错误地址或密钥。写入失败时自动回滚。
 
@@ -23,7 +23,7 @@ description: "通过用户配置的 Gemini 原生 generateContent 接口使用 N
 
 - 首次出图、重新创作、参考图合成与局部修图：均使用随技能更新同步的 `models.generate` / `models.edit`，当前均为 `gemini-nano-banana-2.1`。
 - 默认思考程度为 `thinking_level=high`（可选 `minimal / medium / high`），优先保证构图、物理一致性与文字排版质量。
-- 默认分辨率档位为 `image_size=1K`（可选 `1K / 2K / 4K`）；高细节或密集文字场景可按需指定 `2K` 或 `4K`。默认宽高比为 `aspect_ratio=auto`（不传 `aspectRatio`，由模型按提示词或参考图自动决定）。用户明确指定的参数优先。
+- 默认分辨率档位为 `image_size=4K`（可选 `1K / 2K / 4K`）。除非用户明确说明，或基于当前项目背景、使用场景与尺寸规范需要其他分辨率（如 `1K`、`2K`），否则默认使用 `4K`，不自行降档。默认宽高比为 `aspect_ratio=auto`（不传 `aspectRatio`，由模型按提示词或参考图自动决定）。用户明确指定的参数和项目背景要求优先。
 - 用户选择本技能处理图片请求时，使用已配置的 Gemini 原生 API，并遵循当前用户与宿主的授权要求。图像请求只发送到用户填写的服务地址；配置未完成时说明缺少的字段，不回退到其他服务或内置工具。
 
 ## 配置与运行
@@ -42,7 +42,7 @@ python scripts/image_gen.py check-config
 
 ## 执行流程
 
-1. 判断是新创作还是修图，明确输出用途、分辨率档位（`1K / 2K / 4K`）、宽高比、思考程度、准确文字、保留内容和输入图角色。
+1. 判断是新创作还是修图，明确输出用途、分辨率档位（默认 `4K`；仅在用户明确说明或当前项目背景要求时选用 `1K` 或 `2K`）、宽高比、思考程度、准确文字、保留内容和输入图角色。
 2. 使用宿主可用的图像查看工具（例如 `view_image`）检查本地参考图或待修改图片。标明每张图片是参考、编辑对象还是合成素材，并按提示词描述顺序传入（最多 14 张，官方建议最多 10 张物体参考图与 4 张角色一致性参考图）。
 3. 纯文本出图用 `generate`；带参考图的新创作、风格迁移、多图合成与局部修图统一用 `edit`（通过 `--image` 传入一张或多张参考图）。
 4. 按 Gemini 图像模型特性组织提示词：使用连贯的场景叙事描述主体、环境、构图、镜头光照、原样文字与约束，而不是堆砌零散关键词；局部修改使用自然语言明确说明要改动和须保留的区域。已有详细提示词只整理，不新增人物、物件、品牌或故事情节。
@@ -53,21 +53,21 @@ python scripts/image_gen.py check-config
 
 ## 常用调用
 
-首次出图，默认 Nano Banana 2.1 + `thinking_level=high`：
+首次出图，默认 Nano Banana 2.1 + `thinking_level=high` + `image_size=4K`：
 
 ```bash
 python scripts/image_gen.py generate \
   --prompt "一只哑光陶瓷杯的产品摄影，放在浅灰石材台面上，柔和侧光，画面无文字" \
-  --image-size 2K --aspect-ratio 1:1 --out /absolute/path/cup.png
+  --aspect-ratio 1:1 --out /absolute/path/cup.png
 ```
 
-修图或参考图创作，默认 Nano Banana 2.1 + `thinking_level=high`：
+修图或参考图创作，默认 Nano Banana 2.1 + `thinking_level=high` + `image_size=4K`（仅在用户明确说明或项目背景需要时用 `--image-size` 改选 `1K` 或 `2K`）：
 
 ```bash
 python scripts/image_gen.py edit \
   --image /absolute/path/cup.png \
   --prompt "仅将背景替换为浅灰蓝色柔光摄影棚背景，杯子的造型、釉面纹理、光影方向和画面位置保持不变" \
-  --image-size 2K --out /absolute/path/cup-v2.png
+  --out /absolute/path/cup-v2.png
 ```
 
 命令加 `--dry-run` 可离线检查最终请求 URL 与 JSON 请求体，不联网，也不生成图片。具体参数见 `generate --help`、`edit --help` 或 `generate-batch --help`。
@@ -76,7 +76,7 @@ python scripts/image_gen.py edit \
 
 - 只使用 `version.json` 中的当前模型（当前为 `gemini-nano-banana-2.1`），更新时替换旧版模型配置，不保留旧模型选择或回退。
 - 思考程度 `--thinking-level` 支持 `minimal / medium / high`，默认 `high`；请求中发送 `generationConfig.thinkingConfig.thinkingLevel`（大写枚举），并在解析响应时自动跳过 `thought: true` 的中间思考内容，仅保存最终成图。
-- 分辨率档位 `--image-size` 支持 `1K / 2K / 4K`，默认 `1K`（Nano Banana 2.1 不支持 `512` / `0.5K`）。
+- 分辨率档位 `--image-size` 支持 `1K / 2K / 4K`，默认 `4K`；除非用户明确说明或基于当前项目背景等要求，默认使用 `4K`（Nano Banana 2.1 不支持 `512` / `0.5K`）。
 - 宽高比 `--aspect-ratio` 支持 `auto` 或以下 14 种官方比例：`1:1`、`1:4`、`1:8`、`2:3`、`3:2`、`3:4`、`4:1`、`4:3`、`4:5`、`5:4`、`8:1`、`9:16`、`16:9`、`21:9`。设为 `auto` 时不发送 `aspectRatio`。
 - 输出格式 `--output-format` 支持 `png / jpeg / webp`（默认 `png`）；当服务端返回的 MIME 类型与所选格式不同时，脚本使用 Pillow 在本地转换为目标格式。
 - Nano Banana 2.1 原生不支持透明背景输出，也不使用 alpha 蒙版文件；需要贴纸或抠图素材时可在提示词中要求纯白或纯色背景，局部修改直接用自然语言描述目标区域。

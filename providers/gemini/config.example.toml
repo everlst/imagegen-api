@@ -9,6 +9,6 @@ edit = "gemini-nano-banana-2.1"
 
 [defaults]
 thinking_level = "high"
-image_size = "1K"
+image_size = "4K"
 aspect_ratio = "auto"
 output_format = "png"
