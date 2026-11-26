@@ -140,6 +140,7 @@ def _check_config(args: argparse.Namespace) -> None:
     _normalize_output_format(ACTIVE_CONFIG["defaults"]["output_format"])
     print(json.dumps({
         "skill_version": RELEASE["version"],
+        "provider": RELEASE.get("provider", "openai"),
         "automatic_updates": True,
         "config_file": ACTIVE_CONFIG["path"],
         "base_url": ACTIVE_CONFIG["api"]["base_url"] or None,

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "imagegen-api",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "models": {
     "generate": "gpt-image-2.6-flare",
     "edit": "gpt-image-2.6-sunburst"
@@ -15,5 +15,41 @@
     "requirements.txt",
     "scripts/image_gen.py",
     "scripts/update_skill.py"
-  ]
+  ],
+  "providers": {
+    "openai": {
+      "label": "OpenAI Images API (Image 2.6 Flare / Sunburst)",
+      "models": {
+        "generate": "gpt-image-2.6-flare",
+        "edit": "gpt-image-2.6-sunburst"
+      },
+      "files": {
+        ".gitignore": "skills/imagegen-api/.gitignore",
+        "SKILL.md": "skills/imagegen-api/SKILL.md",
+        "agents/openai.yaml": "skills/imagegen-api/agents/openai.yaml",
+        "config.example.toml": "skills/imagegen-api/config.example.toml",
+        "references/configuration.md": "skills/imagegen-api/references/configuration.md",
+        "requirements.txt": "skills/imagegen-api/requirements.txt",
+        "scripts/image_gen.py": "skills/imagegen-api/scripts/image_gen.py",
+        "scripts/update_skill.py": "skills/imagegen-api/scripts/update_skill.py"
+      }
+    },
+    "gemini": {
+      "label": "Gemini Native API (Nano Banana 2.1)",
+      "models": {
+        "generate": "gemini-nano-banana-2.1",
+        "edit": "gemini-nano-banana-2.1"
+      },
+      "files": {
+        ".gitignore": "skills/imagegen-api/.gitignore",
+        "SKILL.md": "providers/gemini/SKILL.md",
+        "agents/openai.yaml": "providers/gemini/agents/openai.yaml",
+        "config.example.toml": "providers/gemini/config.example.toml",
+        "references/configuration.md": "providers/gemini/references/configuration.md",
+        "requirements.txt": "providers/gemini/requirements.txt",
+        "scripts/image_gen.py": "providers/gemini/scripts/image_gen.py",
+        "scripts/update_skill.py": "skills/imagegen-api/scripts/update_skill.py"
+      }
+    }
+  }
 }

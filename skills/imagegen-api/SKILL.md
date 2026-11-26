@@ -9,11 +9,11 @@ description: "通过用户配置的 OpenAI 兼容 Images API 生成或编辑高�
 
 ## 安装、更新与版本检查
 
-安装和更新使用仓库的 `scripts/update_skill.py install`，不要用遇到已有目录就退出的下载流程代替。已有安装须更新原目录，不创建另一个同名技能。安装时读取仓库最新 README，下载最新更新脚本；默认路径会查找当前 Codex home 的 `skills/imagegen-api` 和 `~/.agents/skills/imagegen-api`，已知宿主加载路径时用 `--dest` 指定该目录。
+安装或手动更新时，如果用户尚未指定模型路线，先询问用户要安装、保留或切换为 **OpenAI**（Image 2.6 Flare / Sunburst）还是 **Gemini**（Nano Banana 2.1，默认思考程度 `high`），再使用仓库的 `scripts/update_skill.py install --provider <openai|gemini>`（已有安装也可运行 `scripts/update_skill.py update --provider <openai|gemini>`）。不要用遇到已有目录就退出的下载流程代替。已有安装须更新原目录，不创建另一个同名技能。安装时读取仓库最新 README，下载最新更新脚本；默认路径会查找当前 Codex home 的 `skills/imagegen-api` 和 `~/.agents/skills/imagegen-api`，已知宿主加载路径时用 `--dest` 指定该目录。
 
-`version.json` 是技能版本和当前模型的唯一来源。更新脚本检查固定 GitHub 仓库 `everlst/imagegen-api` 的 main 提交，更新托管文件，并将本地 `[models]` 同步到该版本。已有 API 地址、密钥、质量、尺寸及其他用户文件保留。更新前备份待修改文件，写入失败时恢复。
+`version.json` 是技能版本、当前路线与模型的唯一来源。更新脚本检查固定 GitHub 仓库 `everlst/imagegen-api` 的 main 提交，按所选路线更新托管文件。同路线更新保留已有 API 地址、密钥、质量、尺寸及其他用户文件，并将本地 `[models]` 同步到该版本；跨路线切换（OpenAI 与 Gemini 互切）时先备份原文件和原 `config.local.toml`，再替换为目标路线的托管文件与空白配置模板。更新前备份待修改文件，写入失败时恢复。
 
-`image_gen.py` 在每次真实生成、编辑或批量任务前自动检查并应用更新，成功后重载当前脚本及配置。更新检查失败时停止，不使用旧版本继续出图。`check-config` 和 `--dry-run` 保持离线；它们展示本地版本，不宣称已检查远端。技能更新后重新读取当前 `SKILL.md`，避免继续使用会话中缓存的旧版说明。详细命令见 [references/configuration.md](references/configuration.md)。
+`image_gen.py` 在每次真实生成、编辑或批量任务前自动检查并应用当前路线的更新，成功后重载当前脚本及配置；此自动检查保持当前已安装路线，不会交互询问。更新检查失败时停止，不使用旧版本继续出图。`check-config` 和 `--dry-run` 保持离线；它们展示本地版本与路线，不宣称已检查远端。技能更新或切换路线后重新读取当前 `SKILL.md`，避免继续使用会话中缓存的旧版说明。详细命令见 [references/configuration.md](references/configuration.md)。
 
 ## 安装后配置
 

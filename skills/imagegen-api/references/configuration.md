@@ -33,25 +33,33 @@ output_format = "png"
 
 ## 安装和自动更新
 
-安装或重新安装时，下载仓库最新的 `skills/imagegen-api/scripts/update_skill.py`，使用已选择的 Python 3.11+ 解释器执行：
+安装或手动更新时，如果用户尚未指定模型路线，Codex 会先询问用户要安装/保留/切换为 OpenAI（Image 2.6 Flare / Sunburst）还是 Gemini（Nano Banana 2.1，默认思考程度 `high`）。确认后下载仓库最新的 `skills/imagegen-api/scripts/update_skill.py`，使用已选择的 Python 3.11+ 解释器执行：
 
 ```bash
-python /path/to/downloaded/update_skill.py install
+# 安装或保持 OpenAI（Image 2.6）
+python /path/to/downloaded/update_skill.py install --provider openai
+
+# 或切换为 Gemini（Nano Banana 2.1）
+python /path/to/downloaded/update_skill.py install --provider gemini
 ```
 
 默认复用检测到的已有安装；自定义或项目级安装须传 `--dest /absolute/path/to/imagegen-api`，该路径是技能本身的目录。如果发现多个同名安装，选择宿主实际加载的目录，避免更新了另一个副本。首次安装使用当前 Codex home 下的 `skills/imagegen-api`。
 
-已安装新版时可主动检查并更新：
+已安装新版时可主动检查更新或切换路线：
 
 ```bash
+# 保持当前路线更新
 python scripts/update_skill.py update
+
+# 显式切换为 Gemini 路线
+python scripts/update_skill.py update --provider gemini
 ```
 
-更新检查和自动更新默认启用：每次真实生成、编辑或批量任务前检查 `everlst/imagegen-api` 的 main 提交，更新后重载再发起图片请求。同一批量任务只在开始时检查；`check-config`、帮助和 `--dry-run` 不联网。更新接口不会收到图片服务的 API 密钥。
+更新检查和自动更新默认启用：每次真实生成、编辑或批量任务前检查 `everlst/imagegen-api` 的 main 提交，保持当前已安装路线更新并重载再发起图片请求。同一批量任务只在开始时检查；`check-config`、帮助和 `--dry-run` 不联网。更新接口不会收到图片服务的 API 密钥。
 
-升级同时覆盖托管的技能文件，并把 `[models]` 迁移到 `version.json` 中的型号。`[api]`、`[defaults]`、文件权限、虚拟环境和用户文件保留。备份保存在安装目录旁的 `.imagegen-api-backups/` 私有 ZIP 文件中，可能包含旧配置密钥，只保留在本机。失败时停止并说明原因，不静默使用旧版本或旧型号。`--config` 指定的独立配置也会在该次真实调用前迁移模型字段。
+同路线升级会覆盖托管的技能文件，并把 `[models]` 迁移到 `version.json` 中的型号，`[api]`、`[defaults]`、文件权限、虚拟环境和用户文件保留。跨路线切换（OpenAI 与 Gemini 互切）时会先把原有托管文件和旧 `config.local.toml` 备份到安装目录旁的 `.imagegen-api-backups/` 私有 ZIP 文件中，再替换为目标路线的技能文件与空白 `config.local.toml` 模板，保留虚拟环境和用户自建文件；切换后按需安装新路线的 `requirements.txt` 并在本机填写目标服务的 `[api]`。失败时停止并说明原因，不静默使用旧版本或旧型号。同路线更新时，`--config` 指定的独立配置也会在该次真实调用前迁移模型字段。
 
-安装或更新完成后必须执行 `check-config`，核对实际安装路径、`skill_version`、`automatic_updates` 和两个模型；不能只凭“目录已存在”或 SKILL.md 中的版本文字宣称完成。接口尚未填写时说明缺少字段，继续执行可选全局偏好询问。已有配置时，用一次 `generate --dry-run` 确认最终请求的型号；此步骤不生成图片。
+安装、更新或切换路线完成后必须执行 `check-config`，核对实际安装路径、`skill_version`、`provider`、`automatic_updates` 和两个模型；不能只凭“目录已存在”或 SKILL.md 中的版本文字宣称完成。接口尚未填写时说明缺少字段，继续执行可选全局偏好询问。已有配置时，用一次 `generate --dry-run` 确认最终请求的型号；此步骤不生成图片。
 
 ## 检查配置
 
@@ -61,7 +69,7 @@ python scripts/update_skill.py update
 python scripts/image_gen.py check-config
 ```
 
-成功时显示 `skill_version`、`automatic_updates: true`、`api_key_set: true`、地址、模型和默认参数，退出码为 0。该命令不联网，也不显示密钥；缺少地址或密钥时以非零状态退出。
+成功时显示 `skill_version`、`provider: "openai"`、`automatic_updates: true`、`api_key_set: true`、地址、模型和默认参数，退出码为 0。该命令不联网，也不显示密钥；缺少地址或密钥时以非零状态退出。
 
 离线检查一次图片请求：
 

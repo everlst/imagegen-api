@@ -1,0 +1,4 @@
+interface:
+  display_name: "ImageGen API"
+  short_description: "使用自定义 Gemini 原生接口（Nano Banana 2.1）生成与编辑高质量图像"
+  default_prompt: "使用 $imagegen-api 生成或修改图片，按已配置的 Gemini 接口和 Nano Banana 2.1 模型执行。"

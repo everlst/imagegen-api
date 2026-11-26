@@ -1,0 +1,14 @@
+# Copy to config.local.toml and fill in your own Gemini service details locally.
+[api]
+base_url = ""
+api_key = ""
+
+[models]
+generate = "gemini-nano-banana-2.1"
+edit = "gemini-nano-banana-2.1"
+
+[defaults]
+thinking_level = "high"
+image_size = "1K"
+aspect_ratio = "auto"
+output_format = "png"

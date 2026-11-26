@@ -25,6 +25,12 @@ REPOSITORY = "everlst/imagegen-api"
 SKILL_PATH = "skills/imagegen-api"
 STATE_FILE = ".update-state.json"
 MAX_DOWNLOAD = 32 * 1024 * 1024
+DEFAULT_PROVIDER = "openai"
+PROVIDER_MODEL_PATTERNS = {
+    "openai": r"gpt-image-[\w.\-]+",
+    "gemini": r"gemini-[\w.\-]+",
+}
+SUPPORTED_PROVIDERS = tuple(PROVIDER_MODEL_PATTERNS.keys())
 
 
 class UpdateError(Exception):
@@ -37,23 +43,33 @@ def _version(value: str) -> tuple[int, ...]:
     return tuple(map(int, value.split(".")))
 
 
-def validate_manifest(value: dict) -> dict:
-    if value.get("schema") != 1 or value.get("name") != "imagegen-api":
-        raise UpdateError("Unsupported imagegen-api release manifest.")
-    _version(value.get("version"))
-    models = value.get("models", {})
-    if set(models) != {"generate", "edit"} or any(
-        not isinstance(model, str) or not re.fullmatch(r"gpt-image-[\w.\-]+", model)
+def normalize_provider(value: str) -> str:
+    if not isinstance(value, str):
+        raise UpdateError(f"Unsupported provider. Choose one of: {', '.join(SUPPORTED_PROVIDERS)}.")
+    normalized = value.strip().lower()
+    if normalized not in PROVIDER_MODEL_PATTERNS:
+        raise UpdateError(f"Unsupported provider '{value}'. Choose one of: {', '.join(SUPPORTED_PROVIDERS)}.")
+    return normalized
+
+
+def _validate_models(models: object, provider: str) -> None:
+    pattern = PROVIDER_MODEL_PATTERNS[provider]
+    if not isinstance(models, dict) or set(models) != {"generate", "edit"} or any(
+        not isinstance(model, str) or not re.fullmatch(pattern, model)
         for model in models.values()
     ):
-        raise UpdateError("Release manifest must specify the current generation and edit models.")
-    files = value.get("files")
-    if not isinstance(files, list) or len(files) != len(set(files)):
+        raise UpdateError(f"Release manifest must specify valid {provider} generation and edit models.")
+
+
+def _validate_managed_names(names: object) -> None:
+    if not isinstance(names, list) or len(names) != len(set(names)):
         raise UpdateError("Invalid managed file list.")
     required = {"SKILL.md", "config.example.toml", "scripts/image_gen.py", "scripts/update_skill.py"}
-    if not required.issubset(files):
+    if not required.issubset(names):
         raise UpdateError("Release is missing required skill files.")
-    for name in files:
+    for name in names:
+        if not isinstance(name, str):
+            raise UpdateError("Release contains an invalid managed file path.")
         path = PurePosixPath(name)
         if (
             path.is_absolute() or ".." in path.parts or "\\" in name
@@ -62,7 +78,105 @@ def validate_manifest(value: dict) -> dict:
                     or path.parts[0] in {"scripts", "references", "agents", "assets"})
         ):
             raise UpdateError("Release contains an invalid managed file path.")
+
+
+def _validate_source_path(source_path: object, provider: str) -> None:
+    if not isinstance(source_path, str):
+        raise UpdateError("Release contains an invalid provider source path.")
+    path = PurePosixPath(source_path)
+    allowed_prefixes = (f"{SKILL_PATH}/", f"providers/{provider}/")
+    if (
+        path.is_absolute() or ".." in path.parts or "\\" in source_path
+        or str(path) != source_path
+        or not source_path.startswith(allowed_prefixes)
+    ):
+        raise UpdateError("Release contains an invalid provider source path.")
+
+
+def validate_manifest(value: dict) -> dict:
+    if not isinstance(value, dict) or value.get("schema") != 1 or value.get("name") != "imagegen-api":
+        raise UpdateError("Unsupported imagegen-api release manifest.")
+    _version(value.get("version"))
+    provider = value.get("provider")
+    if provider is not None:
+        provider = normalize_provider(provider)
+    _validate_models(value.get("models", {}), provider or DEFAULT_PROVIDER)
+    _validate_managed_names(value.get("files"))
+    providers = value.get("providers")
+    if providers is not None:
+        if not isinstance(providers, dict) or not providers:
+            raise UpdateError("Release providers definition is invalid.")
+        for provider_name, provider_spec in providers.items():
+            normalized_name = normalize_provider(provider_name)
+            if normalized_name != provider_name or not isinstance(provider_spec, dict):
+                raise UpdateError("Release provider entry is invalid.")
+            _validate_models(provider_spec.get("models", {}), normalized_name)
+            file_map = provider_spec.get("files")
+            if not isinstance(file_map, dict):
+                raise UpdateError("Release provider files must map target paths to repository paths.")
+            _validate_managed_names(list(file_map.keys()))
+            for source_path in file_map.values():
+                _validate_source_path(source_path, normalized_name)
+        if "openai" in providers:
+            if providers["openai"]["models"] != value["models"]:
+                raise UpdateError("Release manifest top-level models must match providers.openai.models.")
+            if set(providers["openai"]["files"].keys()) != set(value["files"]):
+                raise UpdateError("Release manifest top-level files must match providers.openai.files.")
     return value
+
+
+def _infer_provider_from_models(models: dict) -> str | None:
+    values = [value for value in models.values() if isinstance(value, str) and value]
+    if not values:
+        return None
+    for provider_name, pattern in PROVIDER_MODEL_PATTERNS.items():
+        if all(re.fullmatch(pattern, value) for value in values):
+            return provider_name
+    return None
+
+
+def detect_installed_provider(destination: Path) -> str | None:
+    state_path = destination / STATE_FILE
+    if state_path.exists() and not state_path.is_symlink():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            provider = state.get("provider")
+            if provider in PROVIDER_MODEL_PATTERNS:
+                return provider
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    version_path = destination / "version.json"
+    if version_path.exists() and not version_path.is_symlink():
+        try:
+            manifest = json.loads(version_path.read_text(encoding="utf-8"))
+            provider = manifest.get("provider")
+            if provider in PROVIDER_MODEL_PATTERNS:
+                return provider
+            if isinstance(manifest.get("models"), dict):
+                inferred = _infer_provider_from_models(manifest["models"])
+                if inferred:
+                    return inferred
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    config_path = destination / "config.local.toml"
+    if config_path.exists() and not config_path.is_symlink():
+        try:
+            parsed_config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_config.get("models"), dict):
+                inferred = _infer_provider_from_models(parsed_config["models"])
+                if inferred:
+                    return inferred
+            defaults = parsed_config.get("defaults")
+            if isinstance(defaults, dict):
+                if any(key in defaults for key in ("thinking_level", "image_size", "aspect_ratio")):
+                    return "gemini"
+                if any(key in defaults for key in ("quality", "size")):
+                    return "openai"
+        except (OSError, ValueError, TypeError):
+            pass
+    if (destination / "SKILL.md").exists():
+        return DEFAULT_PROVIDER
+    return None
 
 
 def _read_manifest(path: Path) -> dict:
@@ -112,24 +226,56 @@ def latest_revision() -> str:
     raise UpdateError("GitHub did not advertise a valid main branch revision.")
 
 
-def download_release(revision: str) -> tuple[dict, dict[str, bytes]]:
+def download_release(revision: str, provider: str = DEFAULT_PROVIDER) -> tuple[dict, dict[str, bytes]]:
+    provider = normalize_provider(provider)
     payload = _download(f"https://codeload.github.com/{REPOSITORY}/zip/{revision}")
-    prefix = f"imagegen-api-{revision}/{SKILL_PATH}/"
+    repo_prefix = f"imagegen-api-{revision}/"
+    skill_prefix = f"{repo_prefix}{SKILL_PATH}/"
     try:
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            def read_file(name: str) -> bytes:
-                info = archive.getinfo(prefix + name)
+            def read_archive_entry(entry_path: str) -> bytes:
+                info = archive.getinfo(entry_path)
                 if stat.S_ISLNK(info.external_attr >> 16) or info.file_size > MAX_DOWNLOAD:
                     raise UpdateError("Release contains an invalid file.")
                 return archive.read(info)
 
-            manifest_bytes = read_file("version.json")
+            manifest_bytes = read_archive_entry(skill_prefix + "version.json")
             manifest = validate_manifest(json.loads(manifest_bytes))
-            files = {name: read_file(name) for name in manifest["files"]}
-            files["version.json"] = manifest_bytes
+            providers = manifest.get("providers")
+            if providers is not None:
+                if provider not in providers:
+                    raise UpdateError(f"Release {manifest['version']} does not include provider '{provider}'.")
+                provider_spec = providers[provider]
+                file_map = provider_spec["files"]
+                files = {
+                    target_name: read_archive_entry(repo_prefix + source_path)
+                    for target_name, source_path in file_map.items()
+                }
+                resolved_manifest = {
+                    "schema": manifest["schema"],
+                    "name": manifest["name"],
+                    "version": manifest["version"],
+                    "provider": provider,
+                    "models": dict(provider_spec["models"]),
+                    "files": list(file_map.keys()),
+                }
+            else:
+                if provider != DEFAULT_PROVIDER:
+                    raise UpdateError(f"Release {manifest['version']} does not support provider '{provider}'.")
+                files = {name: read_archive_entry(skill_prefix + name) for name in manifest["files"]}
+                resolved_manifest = {
+                    "schema": manifest["schema"],
+                    "name": manifest["name"],
+                    "version": manifest["version"],
+                    "provider": DEFAULT_PROVIDER,
+                    "models": dict(manifest["models"]),
+                    "files": list(manifest["files"]),
+                }
+            validate_manifest(resolved_manifest)
+            files["version.json"] = (json.dumps(resolved_manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             if sum(map(len, files.values())) > MAX_DOWNLOAD:
                 raise UpdateError("Unpacked release exceeds the size limit.")
-            return manifest, files
+            return resolved_manifest, files
     except (zipfile.BadZipFile, KeyError, ValueError, TypeError, AttributeError) as exc:
         raise UpdateError("Downloaded release is incomplete or invalid; installed files were not changed.") from exc
 
@@ -206,28 +352,92 @@ def _managed_path(destination: Path, name: str) -> Path:
     return path
 
 
-def apply_release(destination: Path, manifest: dict, files: dict[str, bytes], revision: str,
-                  config_path: Path | None = None) -> dict:
+def _previous_managed_names(destination: Path) -> set[str]:
+    names: set[str] = set()
+    version_path = destination / "version.json"
+    if version_path.exists() and not version_path.is_symlink():
+        try:
+            installed = _read_manifest(version_path)
+            names.update(installed["files"])
+        except UpdateError:
+            pass
+    state_path = destination / STATE_FILE
+    if state_path.exists() and not state_path.is_symlink():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            hashes = state.get("hashes")
+            if isinstance(hashes, dict):
+                names.update(
+                    name for name in hashes.keys()
+                    if isinstance(name, str) and name not in {"version.json", STATE_FILE, "config.local.toml"}
+                )
+        except (OSError, ValueError, TypeError):
+            pass
+    return names
+
+
+def apply_release(
+    destination: Path,
+    manifest: dict,
+    files: dict[str, bytes],
+    revision: str,
+    config_path: Path | None = None,
+    *,
+    previous_provider: str | None = None,
+) -> dict:
     """Caller holds the update lock. Back up before writes and roll back a failed apply."""
+    target_provider = normalize_provider(manifest.get("provider", DEFAULT_PROVIDER))
+    if previous_provider is None:
+        previous_provider = detect_installed_provider(destination)
+    provider_switched = previous_provider is not None and previous_provider != target_provider
     if (destination / "version.json").exists():
         installed = _read_manifest(destination / "version.json")
         if _version(manifest["version"]) < _version(installed["version"]):
             raise UpdateError("Remote release is older than the installed version; refusing a downgrade.")
     planned = {_managed_path(destination, name): data for name, data in files.items()}
-    configs = {destination / "config.local.toml"}
+    previous_names = _previous_managed_names(destination)
+    obsolete_names = previous_names - set(files.keys())
+    removals = [
+        _managed_path(destination, name)
+        for name in sorted(obsolete_names)
+        if (destination / name).exists()
+    ]
+    local_config = destination / "config.local.toml"
+    if local_config.is_symlink():
+        raise UpdateError(f"Configuration is a symlink: {local_config}. Specify its resolved path explicitly.")
+    configs = {local_config}
+    external_config = None
     if config_path:
-        configs.add(config_path.expanduser().resolve())
-    for path in configs:
-        if path.is_symlink():
-            raise UpdateError(f"Configuration is a symlink: {path}. Specify its resolved path explicitly.")
-        original = path.read_bytes() if path.exists() else files["config.example.toml"]
-        planned[path] = migrate_config(original, manifest["models"])
+        resolved_external = config_path.expanduser().resolve()
+        if resolved_external != local_config:
+            if resolved_external.is_symlink():
+                raise UpdateError(f"Configuration is a symlink: {resolved_external}. Specify its resolved path explicitly.")
+            if provider_switched:
+                raise UpdateError("Cannot migrate an external --config file while switching providers; configure a separate file for the new provider.")
+            external_config = resolved_external
+            configs.add(external_config)
+    if provider_switched:
+        planned[local_config] = files["config.example.toml"]
+    else:
+        original_local = local_config.read_bytes() if local_config.exists() else files["config.example.toml"]
+        planned[local_config] = migrate_config(original_local, manifest["models"])
+    if external_config is not None:
+        original_external = external_config.read_bytes() if external_config.exists() else files["config.example.toml"]
+        planned[external_config] = migrate_config(original_external, manifest["models"])
     state_path = _managed_path(destination, STATE_FILE)
-    state = {"version": manifest["version"], "revision": revision,
-             "hashes": {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}}
+    state = {
+        "version": manifest["version"],
+        "provider": target_provider,
+        "revision": revision,
+        "hashes": {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
+    }
     planned[state_path] = (json.dumps(state, indent=2, sort_keys=True) + "\n").encode()
     changes = {path: data for path, data in planned.items() if not path.exists() or path.read_bytes() != data}
-    previous = {path: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) if path.exists() else None for path in changes}
+    affected_paths = list(changes.keys()) + removals
+    previous = {
+        path: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) if path.exists() else None
+        for path in affected_paths
+    }
     backup = None
     if any(value is not None for value in previous.values()):
         folder = destination.parent / f".{destination.name}-backups"
@@ -240,41 +450,73 @@ def apply_release(destination: Path, manifest: dict, files: dict[str, bytes], re
                     label = str(path.relative_to(destination)) if path.is_relative_to(destination) else "external-config.toml"
                     archive.writestr(label, value[0])
     written = []
+    removed = []
     try:
         for path, data in changes.items():
             mode = previous[path][1] if previous[path] else (0o600 if path in configs or path == state_path else 0o644)
             _atomic_write(path, data, mode)
             written.append(path)
+        for path in removals:
+            path.unlink()
+            removed.append(path)
     except OSError as exc:
+        for path in reversed(removed):
+            if previous[path] is not None:
+                _atomic_write(path, *previous[path])
         for path in reversed(written):
             if previous[path] is None:
                 path.unlink()
             else:
                 _atomic_write(path, *previous[path])
         raise UpdateError(f"Update failed and prior files were restored. Backup: {backup}") from exc
-    return {"version": manifest["version"], "models": manifest["models"], "revision": revision,
-            "destination": str(destination), "changed": any(path != state_path for path in changes),
-            "backup": str(backup) if backup else None, "automatic_updates": True}
+    return {
+        "version": manifest["version"],
+        "provider": target_provider,
+        "models": manifest["models"],
+        "revision": revision,
+        "destination": str(destination),
+        "changed": any(path != state_path for path in changes) or bool(removed),
+        "provider_switched": provider_switched,
+        "previous_provider": previous_provider if provider_switched else None,
+        "config_reset": provider_switched and previous.get(local_config) is not None,
+        "backup": str(backup) if backup else None,
+        "automatic_updates": True,
+    }
 
 
-def update(destination: Path, config_path: Path | None = None) -> dict:
+def update(destination: Path, config_path: Path | None = None, provider: str | None = None) -> dict:
     destination = destination.expanduser().resolve()
     with _lock(destination):
+        previous_provider = detect_installed_provider(destination)
+        target_provider = normalize_provider(provider) if provider is not None else (previous_provider or DEFAULT_PROVIDER)
         revision = latest_revision()
         files = None
         try:
             state = json.loads((destination / STATE_FILE).read_text(encoding="utf-8"))
             manifest = _read_manifest(destination / "version.json")
             names = [*manifest["files"], "version.json"]
-            if state["revision"] == revision and set(state["hashes"]) == set(names):
+            if (
+                state["revision"] == revision
+                and state.get("provider") == target_provider
+                and manifest.get("provider") == target_provider
+                and "providers" not in manifest
+                and set(state["hashes"]) == set(names)
+            ):
                 candidate = {name: _managed_path(destination, name).read_bytes() for name in names}
                 if all(hashlib.sha256(data).hexdigest() == state["hashes"][name] for name, data in candidate.items()):
                     files = candidate
         except (OSError, ValueError, KeyError, TypeError, UpdateError):
             pass
         if files is None:
-            manifest, files = download_release(revision)
-        return apply_release(destination, manifest, files, revision, config_path)
+            manifest, files = download_release(revision, target_provider)
+        return apply_release(
+            destination,
+            manifest,
+            files,
+            revision,
+            config_path,
+            previous_provider=previous_provider,
+        )
 
 
 def install_destination() -> Path:
@@ -291,11 +533,17 @@ def main() -> int:
     parser.add_argument("command", choices=["install", "update"])
     parser.add_argument("--dest", type=Path, help="Exact skill directory (existing installations are updated in place)")
     parser.add_argument("--config", type=Path, help="Also migrate a separately selected configuration")
+    parser.add_argument(
+        "--provider",
+        type=str.lower,
+        choices=list(SUPPORTED_PROVIDERS),
+        help="Model provider route to install or switch to (openai or gemini)",
+    )
     args = parser.parse_args()
     destination = args.dest or (install_destination() if args.command == "install" else Path(__file__).resolve().parents[1])
     if args.command == "update" and not (destination / "SKILL.md").exists():
         raise UpdateError("Cannot locate the installed skill. Use install or pass --dest.")
-    result = update(destination, args.config)
+    result = update(destination, args.config, args.provider)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

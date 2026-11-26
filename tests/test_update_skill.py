@@ -23,6 +23,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "skills/imagegen-api"
+GEMINI_SOURCE = ROOT / "providers/gemini"
 SPEC = importlib.util.spec_from_file_location("tested_updater", SOURCE / "scripts/update_skill.py")
 UPDATER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(UPDATER)
@@ -42,20 +43,57 @@ quality = "high"
 size = "1024x1024"
 output_format = "png"
 '''
+OLD_GEMINI_CONFIG = b'''# Private Gemini configuration (test values only)
+[api]
+base_url = "https://gemini.example.invalid/v1beta"
+api_key = "fake-gemini-key"
+
+[models]
+generate = "gemini-3.1-flash-image"
+edit = "gemini-3.1-flash-image"
+
+[defaults]
+thinking_level = "high"
+image_size = "2K"
+aspect_ratio = "16:9"
+output_format = "png"
+'''
 
 
-def release():
+def repo_release():
     manifest = json.loads((SOURCE / "version.json").read_text())
-    files = {name: (SOURCE / name).read_bytes() for name in manifest["files"]}
-    files["version.json"] = (SOURCE / "version.json").read_bytes()
-    return manifest, files
+    repo_files = {"skills/imagegen-api/version.json": (SOURCE / "version.json").read_bytes()}
+    for provider_spec in manifest["providers"].values():
+        for source_path in provider_spec["files"].values():
+            repo_files[source_path] = (ROOT / source_path).read_bytes()
+    return manifest, repo_files
 
 
-def archive_bytes(files, revision=REVISION):
+def expected_installed(manifest, repo_files, provider="openai"):
+    provider_spec = manifest["providers"][provider]
+    resolved_manifest = {
+        "schema": manifest["schema"],
+        "name": manifest["name"],
+        "version": manifest["version"],
+        "provider": provider,
+        "models": dict(provider_spec["models"]),
+        "files": list(provider_spec["files"].keys()),
+    }
+    installed_files = {
+        target_name: repo_files[source_path]
+        for target_name, source_path in provider_spec["files"].items()
+    }
+    installed_files["version.json"] = (
+        json.dumps(resolved_manifest, ensure_ascii=False, indent=2) + "\n"
+    ).encode("utf-8")
+    return resolved_manifest, installed_files
+
+
+def archive_bytes(repo_files, revision=REVISION):
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w") as archive:
-        for name, data in files.items():
-            archive.writestr(f"imagegen-api-{revision}/skills/imagegen-api/{name}", data)
+        for repo_path, data in repo_files.items():
+            archive.writestr(f"imagegen-api-{revision}/{repo_path}", data)
     return stream.getvalue()
 
 
@@ -83,11 +121,13 @@ class UpdateSkillTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.destination = self.root / "skills/imagegen-api"
-        self.manifest, self.files = release()
+        self.manifest, self.repo_files = repo_release()
+        self.openai_manifest, self.files = expected_installed(self.manifest, self.repo_files, "openai")
+        self.gemini_manifest, self.gemini_files = expected_installed(self.manifest, self.repo_files, "gemini")
 
     @contextmanager
     def remote(self, files=None, failure=None, revision=REVISION, refs=None):
-        payload = archive_bytes(self.files if files is None else files, revision)
+        payload = archive_bytes(self.repo_files if files is None else files, revision)
         def response(request, timeout):
             if failure:
                 raise URLError(failure)
@@ -120,12 +160,133 @@ class UpdateSkillTests(unittest.TestCase):
         with self.remote():
             result = UPDATER.update(self.destination)
         self.assertTrue(result["changed"])
+        self.assertEqual(result["provider"], "openai")
+        self.assertFalse(result["provider_switched"])
         for name, data in self.files.items():
             self.assertEqual((self.destination / name).read_bytes(), data)
         config = self.destination / "config.local.toml"
         self.assertEqual(tomllib.loads(config.read_text())["models"], self.manifest["models"])
         self.assertEqual(config.stat().st_mode & 0o777, 0o600)
         self.assertIsNone(result["backup"])
+
+    def test_fresh_gemini_install_creates_nano_banana_release_and_high_thinking_config(self):
+        with self.remote():
+            result = UPDATER.update(self.destination, provider="gemini")
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["provider"], "gemini")
+        self.assertFalse(result["provider_switched"])
+        self.assertFalse(result["config_reset"])
+        for name, data in self.gemini_files.items():
+            self.assertEqual((self.destination / name).read_bytes(), data)
+        config = self.destination / "config.local.toml"
+        parsed = tomllib.loads(config.read_text())
+        self.assertEqual(parsed["models"], {
+            "generate": "gemini-nano-banana-2.1",
+            "edit": "gemini-nano-banana-2.1",
+        })
+        self.assertEqual(parsed["defaults"], {
+            "thinking_level": "high",
+            "image_size": "1K",
+            "aspect_ratio": "auto",
+            "output_format": "png",
+        })
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        self.assertIsNone(result["backup"])
+
+    def test_switching_providers_backs_up_and_replaces_files_and_config_both_ways(self):
+        self.legacy_install()
+        with self.remote():
+            to_gemini = UPDATER.update(self.destination, provider="gemini")
+        self.assertTrue(to_gemini["changed"])
+        self.assertTrue(to_gemini["provider_switched"])
+        self.assertEqual(to_gemini["previous_provider"], "openai")
+        self.assertEqual(to_gemini["provider"], "gemini")
+        self.assertTrue(to_gemini["config_reset"])
+        for name, data in self.gemini_files.items():
+            self.assertEqual((self.destination / name).read_bytes(), data)
+        self.assertEqual((self.destination / "personal-notes.txt").read_text(), "preserve personal notes")
+        self.assertEqual((self.destination / "scripts/user-helper.py").read_text(), "# preserve user helper")
+        gemini_cfg = tomllib.loads((self.destination / "config.local.toml").read_text())
+        self.assertEqual(gemini_cfg["api"], {"base_url": "", "api_key": ""})
+        self.assertEqual(gemini_cfg["models"]["generate"], "gemini-nano-banana-2.1")
+        self.assertEqual(gemini_cfg["defaults"]["thinking_level"], "high")
+        with zipfile.ZipFile(to_gemini["backup"]) as archive:
+            self.assertEqual(archive.read("config.local.toml"), OLD_CONFIG)
+            self.assertEqual(archive.read("SKILL.md"), b"old installed skill")
+
+        (self.destination / "config.local.toml").write_bytes(
+            UPDATER.migrate_config(OLD_GEMINI_CONFIG, self.gemini_manifest["models"])
+        )
+        with self.remote() as network:
+            stay_gemini = UPDATER.update(self.destination)
+        self.assertFalse(stay_gemini["changed"])
+        self.assertEqual(stay_gemini["provider"], "gemini")
+        self.assertFalse(stay_gemini["provider_switched"])
+        self.assertEqual(network.call_count, 1)
+
+        with self.remote():
+            to_openai = UPDATER.update(self.destination, provider="openai")
+        self.assertTrue(to_openai["changed"])
+        self.assertTrue(to_openai["provider_switched"])
+        self.assertEqual(to_openai["previous_provider"], "gemini")
+        self.assertEqual(to_openai["provider"], "openai")
+        self.assertTrue(to_openai["config_reset"])
+        for name, data in self.files.items():
+            self.assertEqual((self.destination / name).read_bytes(), data)
+        openai_cfg = tomllib.loads((self.destination / "config.local.toml").read_text())
+        self.assertEqual(openai_cfg["api"], {"base_url": "", "api_key": ""})
+        self.assertEqual(openai_cfg["models"], self.manifest["models"])
+        self.assertEqual(openai_cfg["defaults"]["quality"], "max")
+        with zipfile.ZipFile(to_openai["backup"]) as archive:
+            self.assertIn(b"fake-gemini-key", archive.read("config.local.toml"))
+            self.assertEqual(archive.read("SKILL.md"), self.gemini_files["SKILL.md"])
+
+    def test_provider_switch_rejects_external_config_and_leaves_files_unchanged(self):
+        with self.remote():
+            UPDATER.update(self.destination, provider="openai")
+        external = self.root / "external-openai.toml"
+        external.write_bytes(OLD_CONFIG)
+        before = snapshot(self.destination)
+        with self.remote(), self.assertRaises(UPDATER.UpdateError):
+            UPDATER.update(self.destination, external, provider="gemini")
+        self.assertEqual(snapshot(self.destination), before)
+        self.assertEqual(external.read_bytes(), OLD_CONFIG)
+
+    def test_v111_manifest_compatibility_and_upgrade_normalization(self):
+        import re
+
+        raw_manifest = json.loads((SOURCE / "version.json").read_text())
+        self.assertEqual(raw_manifest["schema"], 1)
+        self.assertEqual(raw_manifest["name"], "imagegen-api")
+        self.assertTrue(re.fullmatch(r"\d+\.\d+\.\d+", raw_manifest["version"]))
+        self.assertEqual(set(raw_manifest["models"]), {"generate", "edit"})
+        for model_name in raw_manifest["models"].values():
+            self.assertTrue(re.fullmatch(r"gpt-image-[\w.\-]+", model_name))
+        self.assertTrue(
+            {"SKILL.md", "config.example.toml", "scripts/image_gen.py", "scripts/update_skill.py"}
+            .issubset(raw_manifest["files"])
+        )
+        self.copy_current_with_old_config()
+        (self.destination / "config.local.toml").write_bytes(
+            UPDATER.migrate_config(OLD_CONFIG, self.manifest["models"])
+        )
+        legacy_state = {
+            "version": raw_manifest["version"],
+            "revision": REVISION,
+            "hashes": {name: "0" * 64 for name in [*raw_manifest["files"], "version.json"]},
+        }
+        (self.destination / UPDATER.STATE_FILE).write_text(json.dumps(legacy_state))
+        process, events = self.cli("generate")
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertIn("reloading", process.stderr)
+        images = [entry for entry in events if entry["kind"] == "image"]
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]["model"], self.manifest["models"]["generate"])
+        installed_manifest = json.loads((self.destination / "version.json").read_text())
+        self.assertEqual(installed_manifest["provider"], "openai")
+        self.assertNotIn("providers", installed_manifest)
+        installed_state = json.loads((self.destination / UPDATER.STATE_FILE).read_text())
+        self.assertEqual(installed_state["provider"], "openai")
 
     def test_versionless_legacy_install_updates_models_and_preserves_user_files(self):
         self.legacy_install()
@@ -213,8 +374,8 @@ class UpdateSkillTests(unittest.TestCase):
     def test_incomplete_archive_does_not_change_existing_files(self):
         self.legacy_install()
         before = snapshot(self.destination)
-        broken = dict(self.files)
-        del broken["scripts/image_gen.py"]
+        broken = dict(self.repo_files)
+        del broken["skills/imagegen-api/scripts/image_gen.py"]
         with self.remote(files=broken), self.assertRaises(UPDATER.UpdateError):
             UPDATER.update(self.destination)
         self.assertEqual(snapshot(self.destination), before)
@@ -260,7 +421,7 @@ class UpdateSkillTests(unittest.TestCase):
         support = self.root / "fake-modules"
         support.mkdir(exist_ok=True)
         fixture = self.root / "release.zip"
-        fixture.write_bytes(archive_bytes(self.files if files is None else files, revision))
+        fixture.write_bytes(archive_bytes(self.repo_files if files is None else files, revision))
         refs_fixture = self.root / "git-refs.bin"
         refs_fixture.write_bytes(git_advertisement(revision) if refs is None else refs)
         event_file = self.root / "events.jsonl"
@@ -308,6 +469,64 @@ class UpdateSkillTests(unittest.TestCase):
                     super().__init__(**kwargs)
                     self.images = AsyncImages()
             sys.modules["openai"] = types.SimpleNamespace(OpenAI=OpenAI, AsyncOpenAI=AsyncOpenAI)
+
+            class FakeResponse:
+                def __init__(self, status_code, payload, headers=None):
+                    self.status_code = status_code
+                    self._payload = payload
+                    self.headers = headers or {}
+                    self.text = json.dumps(payload)
+                def json(self):
+                    return self._payload
+
+            def gemini_post(url, headers=None, json=None):
+                assert headers["x-goog-api-key"] == "fake-gemini-key"
+                assert headers["Content-Type"] == "application/json"
+                event({"kind": "gemini", "url": url, "body": json})
+                if os.environ.get("REGRESSION_GEMINI_MODE") == "blocked":
+                    return FakeResponse(200, {
+                        "candidates": [{"finishReason": "IMAGE_SAFETY", "content": {"parts": [{"text": "blocked"}]}}]
+                    })
+                if os.environ.get("REGRESSION_GEMINI_MODE") == "convert_jpeg":
+                    from PIL import Image
+                    buf = io.BytesIO()
+                    Image.new("RGB", (4, 4), (20, 120, 200)).save(buf, format="JPEG")
+                    final_data = base64.b64encode(buf.getvalue()).decode("ascii")
+                    final_mime = "image/jpeg"
+                else:
+                    final_data = base64.b64encode(b"offline gemini final image").decode("ascii")
+                    final_mime = "image/png"
+                thought_data = base64.b64encode(b"interim thought sketch").decode("ascii")
+                return FakeResponse(200, {
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "planning layout"},
+                                {"thought": True, "inlineData": {"mimeType": "image/png", "data": thought_data}},
+                                {"inlineData": {"mimeType": final_mime, "data": final_data}},
+                            ]
+                        }
+                    }]
+                })
+
+            class FakeClient:
+                def __init__(self, timeout=None):
+                    self.timeout = timeout
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def post(self, url, headers=None, json=None):
+                    return gemini_post(url, headers=headers, json=json)
+
+            class FakeAsyncClient:
+                def __init__(self, timeout=None):
+                    self.timeout = timeout
+                async def __aenter__(self): return self
+                async def __aexit__(self, *args): return False
+                async def post(self, url, headers=None, json=None):
+                    return gemini_post(url, headers=headers, json=json)
+
+            sys.modules["httpx"] = types.SimpleNamespace(Client=FakeClient, AsyncClient=FakeAsyncClient)
         '''))
         env = dict(os.environ, PYTHONPATH=str(support), PYTHONDONTWRITEBYTECODE="1",
                    REGRESSION_ARCHIVE=str(fixture), REGRESSION_EVENTS=str(event_file),
@@ -350,6 +569,7 @@ class UpdateSkillTests(unittest.TestCase):
                 event_file.unlink(missing_ok=True)
                 self.copy_current_with_old_config()
                 older_manifest = copy.deepcopy(self.manifest)
+                older_manifest.pop("providers", None)
                 older_manifest["version"] = "1.0.0"
                 older_manifest["models"] = tomllib.loads(OLD_CONFIG.decode())["models"]
                 (self.destination / "version.json").write_text(json.dumps(older_manifest))
@@ -446,18 +666,20 @@ class UpdateSkillTests(unittest.TestCase):
         initial_version = self.manifest["version"]
         next_revision = "b" * 40
         next_manifest = copy.deepcopy(self.manifest)
-        next_manifest.update(version="1.2.0", models={
+        next_models = {
             "generate": "gpt-image-test-next-flare",
             "edit": "gpt-image-test-next-sunburst",
-        })
-        next_files = dict(self.files)
-        next_files["version.json"] = json.dumps(next_manifest).encode()
-        next_files["config.example.toml"] = UPDATER.migrate_config(
-            next_files["config.example.toml"], next_manifest["models"])
-        marker = "REGRESSION: running simulated release 1.2.0 code"
+        }
+        next_manifest.update(version="1.3.0", models=next_models)
+        next_manifest["providers"]["openai"]["models"] = dict(next_models)
+        next_files = dict(self.repo_files)
+        next_files["skills/imagegen-api/version.json"] = json.dumps(next_manifest).encode()
+        next_files["skills/imagegen-api/config.example.toml"] = UPDATER.migrate_config(
+            next_files["skills/imagegen-api/config.example.toml"], next_models)
+        marker = "REGRESSION: running simulated release 1.3.0 code"
         anchor = b"    global ACTIVE_CONFIG\n"
-        self.assertEqual(next_files["scripts/image_gen.py"].count(anchor), 1)
-        next_files["scripts/image_gen.py"] = next_files["scripts/image_gen.py"].replace(
+        self.assertEqual(next_files["skills/imagegen-api/scripts/image_gen.py"].count(anchor), 1)
+        next_files["skills/imagegen-api/scripts/image_gen.py"] = next_files["skills/imagegen-api/scripts/image_gen.py"].replace(
             anchor, anchor + f"    print({marker!r}, file=sys.stderr)\n".encode())
         backup_directory = self.destination.parent / ".imagegen-api-backups"
         event_file = self.root / "events.jsonl"
@@ -485,7 +707,7 @@ class UpdateSkillTests(unittest.TestCase):
                 process, events = self.cli(command, files=next_files, revision=next_revision)
                 self.assertEqual(process.returncode, 0, process.stderr)
                 self.assertEqual(process.stderr.count(marker), 1, process.stderr)
-                self.assertIn("Updated imagegen-api to 1.2.0; reloading", process.stderr)
+                self.assertIn("Updated imagegen-api to 1.3.0; reloading", process.stderr)
                 updates = [event["url"] for event in events if event["kind"] == "update"]
                 self.assertEqual(updates, [
                     REFS_URL,
@@ -502,9 +724,9 @@ class UpdateSkillTests(unittest.TestCase):
                 self.assertEqual(tomllib.loads(config_path.read_text()),
                                  dict(before_config, models=next_manifest["models"]))
                 self.assertEqual((self.destination / "scripts/image_gen.py").read_bytes(),
-                                 next_files["scripts/image_gen.py"])
+                                 next_files["skills/imagegen-api/scripts/image_gen.py"])
                 state = json.loads((self.destination / UPDATER.STATE_FILE).read_text())
-                self.assertEqual((state["version"], state["revision"]), ("1.2.0", next_revision))
+                self.assertEqual((state["version"], state["revision"]), ("1.3.0", next_revision))
                 new_backups = set(backup_directory.glob("*.zip")) - before_backups
                 self.assertEqual(len(new_backups), 1)
                 with zipfile.ZipFile(next(iter(new_backups))) as archive:
@@ -528,6 +750,261 @@ class UpdateSkillTests(unittest.TestCase):
                 self.assertEqual({str(path.relative_to(self.destination)): path.stat().st_mtime_ns
                                   for path in self.destination.rglob("*") if path.is_file()}, after_times)
                 self.assertEqual(snapshot(backup_directory), after_backups)
+
+    def test_gemini_cli_check_config_dry_run_and_validation(self):
+        env, _ = self.cli_environment()
+        installed = subprocess.run(
+            [sys.executable, str(SOURCE / "scripts/update_skill.py"),
+             "install", "--provider", "gemini", "--dest", str(self.destination)],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertEqual(json.loads(installed.stdout)["provider"], "gemini")
+        migrated = UPDATER.migrate_config(OLD_GEMINI_CONFIG, self.gemini_manifest["models"])
+        (self.destination / "config.local.toml").write_bytes(migrated)
+        before = snapshot(self.destination)
+        (self.root / "events.jsonl").unlink(missing_ok=True)
+
+        check_proc, events = self.cli("check-config", fail=True)
+        self.assertEqual(check_proc.returncode, 0, check_proc.stderr)
+        self.assertEqual(events, [])
+        check_payload = json.loads(check_proc.stdout)
+        self.assertEqual(check_payload["provider"], "gemini")
+        self.assertEqual(check_payload["models"]["generate"], "gemini-nano-banana-2.1")
+        self.assertEqual(check_payload["defaults"]["thinking_level"], "high")
+        self.assertEqual(check_payload["defaults"]["image_size"], "2K")
+        self.assertEqual(check_payload["defaults"]["aspect_ratio"], "16:9")
+
+        dry_proc, events = self.cli("generate", fail=True, flags=("--dry-run",))
+        self.assertEqual(dry_proc.returncode, 0, dry_proc.stderr)
+        self.assertEqual(events, [])
+        dry_payload = json.loads(dry_proc.stdout)
+        self.assertEqual(
+            dry_payload["request_url"],
+            "https://gemini.example.invalid/v1beta/models/gemini-nano-banana-2.1:generateContent",
+        )
+        self.assertEqual(dry_payload["body"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH")
+        self.assertEqual(dry_payload["body"]["generationConfig"]["imageConfig"], {
+            "imageSize": "2K",
+            "aspectRatio": "16:9",
+        })
+
+        auto_proc, _ = self.cli("generate", fail=True, flags=("--dry-run", "--aspect-ratio", "auto"))
+        self.assertEqual(auto_proc.returncode, 0, auto_proc.stderr)
+        self.assertEqual(
+            json.loads(auto_proc.stdout)["body"]["generationConfig"]["imageConfig"],
+            {"imageSize": "2K"},
+        )
+
+        for bad_flags in [
+            ("--thinking-level", "xhigh"),
+            ("--image-size", "512"),
+            ("--aspect-ratio", "7:3"),
+            ("--model", "gpt-image-2.6-flare"),
+        ]:
+            with self.subTest(bad_flags=bad_flags):
+                bad_proc, events = self.cli("generate", fail=True, flags=("--dry-run", *bad_flags))
+                self.assertNotEqual(bad_proc.returncode, 0)
+                self.assertEqual(events, [])
+        self.assertEqual(snapshot(self.destination), before)
+
+    def test_gemini_cli_generate_edit_batch_skips_thought_images_and_converts_format(self):
+        env, _ = self.cli_environment()
+        installed = subprocess.run(
+            [sys.executable, str(SOURCE / "scripts/update_skill.py"),
+             "install", "--provider", "gemini", "--dest", str(self.destination)],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        (self.destination / "config.local.toml").write_bytes(
+            UPDATER.migrate_config(OLD_GEMINI_CONFIG, self.gemini_manifest["models"])
+        )
+        for command in ("generate", "edit", "generate-batch"):
+            with self.subTest(command=command):
+                (self.root / "events.jsonl").unlink(missing_ok=True)
+                process, events = self.cli(command, flags=("--force",))
+                self.assertEqual(process.returncode, 0, process.stderr)
+                gemini_events = [entry for entry in events if entry["kind"] == "gemini"]
+                self.assertEqual(len(gemini_events), 1, events)
+                self.assertEqual(
+                    gemini_events[0]["url"],
+                    "https://gemini.example.invalid/v1beta/models/gemini-nano-banana-2.1:generateContent",
+                )
+                gen_cfg = gemini_events[0]["body"]["generationConfig"]
+                self.assertEqual(gen_cfg["thinkingConfig"]["thinkingLevel"], "HIGH")
+                self.assertEqual(gen_cfg["imageConfig"], {"imageSize": "2K", "aspectRatio": "16:9"})
+                if command == "edit":
+                    parts = gemini_events[0]["body"]["contents"][0]["parts"]
+                    self.assertEqual(len(parts), 2)
+                    self.assertEqual(parts[1]["inlineData"]["mimeType"], "image/png")
+                    self.assertEqual((self.root / "result-edit.png").read_bytes(), b"offline gemini final image")
+                elif command == "generate":
+                    self.assertEqual((self.root / "result-generate.png").read_bytes(), b"offline gemini final image")
+                else:
+                    batch_files = list((self.root / "batch").glob("*.png"))
+                    self.assertEqual(len(batch_files), 1)
+                    self.assertEqual(batch_files[0].read_bytes(), b"offline gemini final image")
+
+        convert_env, _ = self.cli_environment()
+        convert_env["REGRESSION_GEMINI_MODE"] = "convert_jpeg"
+        converted_out = self.root / "converted.png"
+        convert_proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.destination / "scripts/image_gen.py"),
+                "generate",
+                "--prompt",
+                "test convert",
+                "--output-format",
+                "png",
+                "--out",
+                str(converted_out),
+            ],
+            cwd=self.root,
+            env=convert_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(convert_proc.returncode, 0, convert_proc.stderr)
+        self.assertTrue(converted_out.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+        blocked_env, _ = self.cli_environment()
+        blocked_env["REGRESSION_GEMINI_MODE"] = "blocked"
+        blocked_proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.destination / "scripts/image_gen.py"),
+                "generate",
+                "--prompt",
+                "blocked test",
+                "--out",
+                str(self.root / "blocked.png"),
+            ],
+            cwd=self.root,
+            env=blocked_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(blocked_proc.returncode, 0)
+        self.assertIn("IMAGE_SAFETY", blocked_proc.stderr)
+
+    def test_gemini_future_release_updates_and_preserves_gemini_provider(self):
+        env, _ = self.cli_environment()
+        installed = subprocess.run(
+            [sys.executable, str(SOURCE / "scripts/update_skill.py"),
+             "install", "--provider", "gemini", "--dest", str(self.destination)],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        initial_cfg = UPDATER.migrate_config(OLD_GEMINI_CONFIG, self.gemini_manifest["models"])
+        (self.destination / "config.local.toml").write_bytes(initial_cfg)
+
+        next_revision = "d" * 40
+        next_manifest = copy.deepcopy(self.manifest)
+        next_gemini_models = {
+            "generate": "gemini-nano-banana-2.2",
+            "edit": "gemini-nano-banana-2.2",
+        }
+        next_manifest["version"] = "1.3.0"
+        next_manifest["providers"]["gemini"]["models"] = dict(next_gemini_models)
+        next_files = dict(self.repo_files)
+        next_files["skills/imagegen-api/version.json"] = json.dumps(next_manifest).encode()
+        next_files["providers/gemini/config.example.toml"] = UPDATER.migrate_config(
+            next_files["providers/gemini/config.example.toml"], next_gemini_models)
+        marker = "REGRESSION: gemini release 1.3.0 code"
+        anchor = b"    global ACTIVE_CONFIG\n"
+        next_files["providers/gemini/scripts/image_gen.py"] = next_files["providers/gemini/scripts/image_gen.py"].replace(
+            anchor, anchor + f"    print({marker!r}, file=sys.stderr)\n".encode())
+
+        (self.root / "events.jsonl").unlink(missing_ok=True)
+        process, events = self.cli("generate", files=next_files, revision=next_revision)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(process.stderr.count(marker), 1, process.stderr)
+        self.assertIn("Updated imagegen-api to 1.3.0; reloading", process.stderr)
+        gemini_events = [entry for entry in events if entry["kind"] == "gemini"]
+        self.assertEqual(len(gemini_events), 1)
+        self.assertEqual(
+            gemini_events[0]["url"],
+            "https://gemini.example.invalid/v1beta/models/gemini-nano-banana-2.2:generateContent",
+        )
+        migrated_cfg = tomllib.loads((self.destination / "config.local.toml").read_text())
+        self.assertEqual(migrated_cfg["models"], next_gemini_models)
+        self.assertEqual(migrated_cfg["api"]["api_key"], "fake-gemini-key")
+        self.assertEqual(migrated_cfg["defaults"]["thinking_level"], "high")
+        state = json.loads((self.destination / UPDATER.STATE_FILE).read_text())
+        self.assertEqual((state["version"], state["provider"], state["revision"]), ("1.3.0", "gemini", next_revision))
+
+    def test_gemini_edit_rejects_more_than_14_reference_images_and_unsupported_format(self):
+        env, _ = self.cli_environment()
+        subprocess.run(
+            [sys.executable, str(SOURCE / "scripts/update_skill.py"),
+             "install", "--provider", "gemini", "--dest", str(self.destination)],
+            cwd=self.root, env=env, capture_output=True, text=True, timeout=30, check=True)
+        (self.destination / "config.local.toml").write_bytes(
+            UPDATER.migrate_config(OLD_GEMINI_CONFIG, self.gemini_manifest["models"])
+        )
+        extra_flags = []
+        for index in range(14):
+            ref = self.root / f"ref-{index}.png"
+            ref.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+            extra_flags.extend(["--image", str(ref)])
+        too_many, _ = self.cli("edit", fail=True, flags=("--dry-run", *extra_flags))
+        self.assertNotEqual(too_many.returncode, 0)
+        self.assertIn("14", too_many.stderr)
+
+        bmp_path = self.root / "bad.bmp"
+        bmp_path.write_bytes(b"BMfakebmp")
+        bmp_proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.destination / "scripts/image_gen.py"),
+                "edit",
+                "--image",
+                str(bmp_path),
+                "--prompt",
+                "edit bmp",
+                "--dry-run",
+            ],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(bmp_proc.returncode, 0)
+        self.assertIn("Unsupported input image format", bmp_proc.stderr)
+
+    def test_provider_switch_removes_obsolete_managed_file_and_rolls_back_on_error(self):
+        with self.remote():
+            UPDATER.update(self.destination, provider="openai")
+        obsolete = self.destination / "references/obsolete-managed.md"
+        obsolete.write_text("old managed note")
+        state_path = self.destination / UPDATER.STATE_FILE
+        state = json.loads(state_path.read_text())
+        state["hashes"]["references/obsolete-managed.md"] = "0" * 64
+        state_path.write_text(json.dumps(state))
+        before = snapshot(self.destination)
+
+        real_write = UPDATER._atomic_write
+        calls = 0
+
+        def fail_midway(path, content, mode):
+            nonlocal calls
+            calls += 1
+            if calls == 4:
+                raise OSError("simulated switch failure")
+            real_write(path, content, mode)
+
+        with self.remote(), patch.object(UPDATER, "_atomic_write", side_effect=fail_midway):
+            with self.assertRaises(UPDATER.UpdateError):
+                UPDATER.update(self.destination, provider="gemini")
+        self.assertEqual(snapshot(self.destination), before)
+
+        with self.remote():
+            switched = UPDATER.update(self.destination, provider="gemini")
+        self.assertTrue(switched["provider_switched"])
+        self.assertFalse(obsolete.exists())
+        with zipfile.ZipFile(switched["backup"]) as archive:
+            self.assertEqual(archive.read("references/obsolete-managed.md"), b"old managed note")
 
 
 if __name__ == "__main__":
